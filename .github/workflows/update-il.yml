@@ -1,1 +1,230 @@
 
+name: Update Illinois results
+
+on:
+  schedule:
+    - cron: "17 19 * * *"   # about 1:17 PM Chicago, after the midday draws
+    - cron: "47 3 * * *"    # about 9:47 PM Chicago, after the evening draws
+  workflow_dispatch:         # "Run workflow" button (works from the GitHub iPhone app)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: il-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests beautifulsoup4
+      - name: Fetch new draws into index.html
+        run: |
+          cat > /tmp/update_il.py <<'PY'
+          """Refresh the Illinois draw data inside index.html (between IL_DATA_START / IL_DATA_END).
+
+          Primary source: illinoislottery.com results pages. Fallback: lotteryusa.com.
+          Safety: a source is only trusted for a game if at least one of its draws already
+          in the file matches exactly; any mismatch aborts that game. Nothing is invented.
+          """
+          import json, re, sys, time
+          import requests
+          from bs4 import BeautifulSoup
+
+          FILE = sys.argv[1] if len(sys.argv) > 1 else "index.html"
+          UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+                "(KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9"}
+          MON = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+          DATE = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})")
+          # game key -> (count of numbers to read, builder)
+          SHAPE = {
+              "pick3": 4, "pick3eve": 4, "pick4": 5, "pick4eve": 5,
+              "luckydaylotto": 5, "luckydaylottoeve": 5, "lotto": 7,
+          }
+
+          def row(key, d, t, nums):
+              if key.startswith("pick3"):
+                  return {"d": d, "t": t, "g": nums[:3], "f": nums[3]}
+              if key.startswith("pick4"):
+                  return {"d": d, "t": t, "g": nums[:4], "f": nums[4]}
+              if key.startswith("luckyday"):
+                  return {"d": d, "t": t, "n": nums, "s": None}
+              return {"d": d, "n": nums[:6], "s": nums[6]}
+
+          def valid(key, r):
+              if key.startswith("pick"):
+                  return all(0 <= x <= 9 for x in r["g"] + [r["f"]])
+              if key.startswith("luckyday"):
+                  return len(set(r["n"])) == 5 and all(1 <= x <= 45 for x in r["n"])
+              return len(set(r["n"])) == 6 and all(1 <= x <= 50 for x in r["n"]) and 1 <= r["s"] <= 50
+
+          def get(url, tries=3):
+              for i in range(tries):
+                  try:
+                      r = requests.get(url, headers=UA, timeout=30)
+                      if r.status_code == 200 and len(r.text) > 2000:
+                          return r.text
+                      print(f"  {url} -> HTTP {r.status_code}")
+                  except Exception as e:
+                      print(f"  {url} -> {e}")
+                  time.sleep(4 * (i + 1))
+              return None
+
+          def blocks(text):
+              """Split page text into (date, following_text) chunks."""
+              text = re.sub(r"\s+", " ", text)
+              ms = list(DATE.finditer(text))
+              for i, m in enumerate(ms):
+                  end = ms[i + 1].start() if i + 1 < len(ms) else min(len(text), m.end() + 400)
+                  d = f"{m.group(3)}-{MON[m.group(1)]:02d}-{int(m.group(2)):02d}"
+                  yield d, text[m.end():end]
+
+          def ints(chunk, n):
+              toks = [t for t in re.split(r"[\s,:|()]+", chunk) if re.fullmatch(r"\d{1,2}", t)]
+              return [int(t) for t in toks[:n]] if len(toks) >= n else None
+
+          def page_text(html, main_only):
+              soup = BeautifulSoup(html, "html.parser")
+              node = soup.find("main") if main_only else None
+              return (node or soup.body or soup).get_text(" ")
+
+          # ---------- official site ----------
+          OFFICIAL = {"pick3": ("pick3", "pick3eve"), "pick4": ("pick4", "pick4eve"),
+                      "luckydaylotto": ("luckydaylotto", "luckydaylottoeve"), "lotto": ("lotto", None)}
+
+          def official(slug, mid_key, eve_key, need_back_to):
+              out = {mid_key: [], **({eve_key: []} if eve_key else {})}
+              for p in range(1, 9):
+                  url = f"https://www.illinoislottery.com/dbg/results/{slug}?page={p}&v={int(time.time())}{p}"
+                  html = get(url)
+                  if not html:
+                      return None
+                  oldest = None
+                  for d, chunk in blocks(page_text(html, True)):
+                      if eve_key:
+                          m = re.match(r"\s*(midday|evening)\b(.*)", chunk, re.S)
+                          if not m:
+                              continue
+                          t, rest = m.group(1), m.group(2)
+                          key = mid_key if t == "midday" else eve_key
+                      else:
+                          t, rest, key = None, chunk.split("LOTTO MILLION")[0], mid_key
+                      nums = ints(rest, SHAPE[key])
+                      if nums:
+                          out[key].append(row(key, d, t, nums))
+                          oldest = d if oldest is None or d < oldest else oldest
+                  if oldest is None:
+                      return None
+                  if oldest <= need_back_to:
+                      break
+                  time.sleep(2)
+              return out
+
+          # ---------- fallback: lotteryusa.com (about 10 most recent draws per page) ----------
+          LUSA = {"pick3": "midday-3", "pick3eve": "daily-3", "pick4": "midday-4", "pick4eve": "daily-4",
+                  "luckydaylotto": "midday-lucky-day-lotto", "luckydaylottoeve": "lucky-day-lotto-evening",
+                  "lotto": "lotto"}
+
+          def lotteryusa(key):
+              html = get(f"https://www.lotteryusa.com/illinois/{LUSA[key]}/")
+              if not html:
+                  return None
+              t = None if key == "lotto" else ("evening" if key.endswith("eve") else "midday")
+              rows = []
+              for d, chunk in blocks(page_text(html, False)):
+                  if key == "lotto":
+                      chunk = re.split(r"(?i)lotto million", chunk)[0]
+                  nums = ints(chunk, SHAPE[key])
+                  if nums:
+                      rows.append(row(key, d, t, nums))
+              return rows
+
+          # ---------- merge ----------
+          def k(r):
+              return (r["d"], r.get("t") or "")
+
+          def merge(data, key, fetched, source, report):
+              have = {k(r): r for r in data[key]["draws"]}
+              seen, new, overlap = {}, [], 0
+              for r in fetched:
+                  if not valid(key, r):
+                      report.append(f"{key}: {source} gave an invalid row {r}; skipped this source")
+                      return False
+                  if k(r) in seen:
+                      if seen[k(r)] != r:
+                          report.append(f"{key}: {source} disagrees with itself for {r['d']}; skipped")
+                          return False
+                      continue
+                  seen[k(r)] = r
+                  if k(r) in have:
+                      if have[k(r)] != r:
+                          report.append(f"{key}: {source} does not match stored {r['d']} ({r} vs {have[k(r)]}); skipped")
+                          return False
+                      overlap += 1
+                  else:
+                      new.append(r)
+              if overlap == 0:
+                  report.append(f"{key}: {source} had no draw overlapping the file (gap or parse problem); skipped")
+                  return False
+              newest = data[key]["draws"][0]["d"] if data[key]["draws"] else ""
+              new = [r for r in new if r["d"] >= newest]
+              new.sort(key=lambda r: (r["d"], r.get("t") == "evening"), reverse=True)
+              if new:
+                  data[key]["draws"] = new + data[key]["draws"]
+                  data[key]["seededThrough"] = data[key]["draws"][0]["d"]
+              report.append(f"{key}: +{len(new)} from {source}, now through {data[key]['seededThrough']}")
+              return True
+
+          def check(data):
+              for key, v in data.items():
+                  ks = [k(r) for r in v["draws"]]
+                  assert len(ks) == len(set(ks)), f"duplicate rows in {key}"
+                  order = [(r["d"], r.get("t") == "evening") for r in v["draws"]]
+                  assert order == sorted(order, reverse=True), f"{key} not newest-first"
+                  assert all(valid(key, r) for r in v["draws"]), f"bad values in {key}"
+
+          def main():
+              s = open(FILE, encoding="utf-8").read()
+              m = re.search(r"(/\* IL_DATA_START \*/\s*const IL_DATA = )(\{.*?\})(;\s*/\* IL_DATA_END \*/)", s, re.S)
+              if not m:
+                  sys.exit("IL_DATA block not found")
+              data = json.loads(m.group(2))
+              report, ok_any = [], False
+              for slug, (mid, eve) in OFFICIAL.items():
+                  keys = [x for x in (mid, eve) if x]
+                  back_to = min(data[x]["draws"][0]["d"] for x in keys)
+                  got = official(slug, mid, eve, back_to)
+                  for key in keys:
+                      done = got is not None and merge(data, key, got[key], "illinoislottery.com", report)
+                      if not done:
+                          rows = lotteryusa(key)
+                          done = rows is not None and merge(data, key, rows, "lotteryusa.com", report)
+                          if rows is None:
+                              report.append(f"{key}: no source could be reached")
+                      ok_any |= bool(done)
+                      time.sleep(2)
+              check(data)
+              print("\n".join(report))
+              if not ok_any:
+                  sys.exit("No source worked for any game; file left unchanged.")
+              out = s[:m.start(2)] + json.dumps(data, separators=(",", ":")) + s[m.end(2):]
+              if out != s:
+                  open(FILE, "w", encoding="utf-8").write(out)
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python /tmp/update_il.py index.html
+      - name: Commit and publish
+        run: |
+          if git diff --quiet; then echo "Already up to date"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Update Illinois results"
+          git push
